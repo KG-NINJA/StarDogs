@@ -2164,8 +2164,9 @@
       z: camera.pos.z - (-p.x * sinYaw + p.z * cosYaw + tz),
     });
     const faces = getFaces(edges);
-    const material = color.match(/[\d.]+/g).map(Number);
+    const defaultMaterial = color.match(/[\d.]+/g).map(Number);
     for (const face of faces) {
+      const material = face.color ? face.color.match(/[\d.]+/g).map(Number) : defaultMaterial;
       const points = face.map(toCamera);
       const clipped = clipDepth(clipDepth(points, display.zNear, true), display.zFar, false);
       if (clipped.length < 3) continue;
@@ -2673,7 +2674,11 @@
   function mapEdgeGeometry(edges, mapPoint) {
     return edges.map(edge => {
       const mapped = edge.map(mapPoint);
-      if (edge.faces) mapped.faces = edge.faces.map(face => face.map(mapPoint));
+      if (edge.faces) mapped.faces = edge.faces.map(face => {
+        const mappedFace = face.map(mapPoint);
+        if (face.color) mappedFace.color = face.color;
+        return mappedFace;
+      });
       return mapped;
     });
   }
@@ -5432,9 +5437,13 @@
     withFaces(rawEdges, [
       [nose, left, tail], [nose, tail, right], [nose, keel, left],
       [nose, right, keel], [left, keel, tail], [right, tail, keel],
-      [rawEdges[0][0], nose, tail], [rawEdges[0][1], tail, nose],
+      [rawEdges[0][0], left, tail], [rawEdges[0][1], tail, right],
       [tail, rawEdges[4][1], { x: player.pos.x, y: centerY, z: tailZ + 5 }],
-    ]);
+    ].map((face, i) => {
+      // 胴体は白、左翼は赤、右翼は青。面ごとの塗装をロール後も維持する。
+      face.color = i < 6 ? "rgb(245,248,255)" : i === 7 ? "rgb(28,112,255)" : "rgb(255,42,54)";
+      return face;
+    }));
     const cosR = Math.cos(player.roll);
     const sinR = Math.sin(player.roll);
     const rotated = mapEdgeGeometry(rawEdges, p => ({
@@ -5945,7 +5954,7 @@
         if (obj.type === "ground") {
           drawEdges(obj.edges, `rgba(32, 126, 255, ${0.25 * cityFade})`, 1, `rgba(10, 66, 200, ${0.6 * cityFade})`);
         } else if (obj.type === "building") {
-          drawEdges(obj.edges, `rgba(0, 123, 255, ${0.78 * cityFade})`, 1.6, `rgba(0, 123, 255, ${0.7 * cityFade})`);
+          drawEdges(obj.edges, `rgba(42, 204, 92, ${0.78 * cityFade})`, 1.6, `rgba(42, 204, 92, ${0.7 * cityFade})`);
         } else if (obj.type === "gate") {
           const pulse = 0.6 + Math.sin(performance.now() * 0.003) * 0.4;
           drawEdges(obj.edges, `rgba(0, 173, 255, ${Math.min(1, pulse) * cityFade})`, 2.2, `rgba(0, 140, 255, ${0.9 * cityFade})`);
