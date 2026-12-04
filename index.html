@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>Wireframe City Shooter</title>
+<title>StarDogs — Polygon City Shooter</title>
 <style>
   :root {
     color-scheme: dark;
@@ -2094,7 +2094,7 @@
   let environment = "city";
   let skyMix = 0;
 
-  // === ワイヤーフレームラインを投影して描画 ===
+  // === 3D座標を投影 ===
   function projectPointXYZ(px, py, pz) {
     const dx = px - camera.pos.x;
     const dy = py - camera.pos.y;
@@ -2119,72 +2119,113 @@
     return projectPointXYZ(ptOrX.x, ptOrX.y, ptOrX.z);
   }
 
-  // === ワイヤーフレームライン描画 ===
-  function drawEdges(edges, color, width, glow, transform) {
-    // transform指定時は平行移動＋ヨー回転をワンパス適用してGC削減
-    ctx.lineWidth = width;
-    ctx.strokeStyle = color;
-    ctx.shadowColor = glow || color;
-    ctx.shadowBlur = glow ? 18 : 0;
-    ctx.beginPath();
-    const hasTransform = Boolean(transform);
-    const tx = hasTransform ? (transform.tx ?? transform.x ?? 0) : 0;
-    const ty = hasTransform ? (transform.ty ?? transform.y ?? 0) : 0;
-    const tz = hasTransform ? (transform.tz ?? transform.z ?? 0) : 0;
-    const yaw = hasTransform ? (transform.yaw ?? 0) : 0;
-    const cosYaw = yaw ? Math.cos(yaw) : 1;
-    const sinYaw = yaw ? Math.sin(yaw) : 0;
-    if (edges instanceof Float32Array) {
-      for (let i = 0; i < edges.length; i += 6) {
-        let ax = edges[i];
-        let ay = edges[i + 1];
-        let az = edges[i + 2];
-        let bx = edges[i + 3];
-        let by = edges[i + 4];
-        let bz = edges[i + 5];
-        if (yaw) {
-          const rxA = ax * cosYaw + az * sinYaw;
-          const rzA = -ax * sinYaw + az * cosYaw;
-          const rxB = bx * cosYaw + bz * sinYaw;
-          const rzB = -bx * sinYaw + bz * cosYaw;
-          ax = rxA;
-          az = rzA;
-          bx = rxB;
-          bz = rzB;
-        }
-        const pa = projectPointXYZ(ax + tx, ay + ty, az + tz);
-        const pb = projectPointXYZ(bx + tx, by + ty, bz + tz);
-        if (!pa || !pb) continue;
-        ctx.moveTo(pa.x, pa.y);
-        ctx.lineTo(pb.x, pb.y);
-      }
-    } else {
-      for (let i = 0; i < edges.length; i++) {
-        const edge = edges[i];
-        let ax = edge[0].x;
-        let ay = edge[0].y;
-        let az = edge[0].z;
-        let bx = edge[1].x;
-        let by = edge[1].y;
-        let bz = edge[1].z;
-        if (yaw) {
-          const rxA = ax * cosYaw + az * sinYaw;
-          const rzA = -ax * sinYaw + az * cosYaw;
-          const rxB = bx * cosYaw + bz * sinYaw;
-          const rzB = -bx * sinYaw + bz * cosYaw;
-          ax = rxA;
-          az = rzA;
-          bx = rxB;
-          bz = rzB;
-        }
-        const pa = projectPointXYZ(ax + tx, ay + ty, az + tz);
-        const pb = projectPointXYZ(bx + tx, by + ty, bz + tz);
-        if (!pa || !pb) continue;
-        ctx.moveTo(pa.x, pa.y);
-        ctx.lineTo(pb.x, pb.y);
+  // 面を最初のエッジに添付すると、既存の配列展開でも部品ごとの面を維持できる。
+  function withFaces(edges, faces) {
+    if (edges.length) edges[0].faces = faces;
+    return edges;
+  }
+
+  function getFaces(edges) {
+    return edges instanceof Float32Array
+      ? edges.faces || []
+      : edges.flatMap(edge => edge.faces || []);
+  }
+
+  // 面の一部がカメラを通過しても消失しないよう、投影前に深度で切り取る。
+  function clipDepth(points, plane, keepGreater) {
+    const result = [];
+    for (let i = 0; i < points.length; i++) {
+      const a = points[i];
+      const b = points[(i + 1) % points.length];
+      const insideA = keepGreater ? a.z >= plane : a.z <= plane;
+      const insideB = keepGreater ? b.z >= plane : b.z <= plane;
+      if (insideA) result.push(a);
+      if (insideA !== insideB) {
+        const t = (plane - a.z) / (b.z - a.z);
+        result.push({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, z: plane });
       }
     }
-    ctx.stroke();
+    return result;
+  }
+
+  const polygonQueue = [];
+
+  // 部品や敵の登録順ではなく、シーン全体の面を奥から手前へ描画する。
+  function drawEdges(edges, color, width, glow, transform) {
+    const tx = transform?.tx ?? transform?.x ?? 0;
+    const ty = transform?.ty ?? transform?.y ?? 0;
+    const tz = transform?.tz ?? transform?.z ?? 0;
+    const yaw = transform?.yaw ?? 0;
+    const cosYaw = yaw ? Math.cos(yaw) : 1;
+    const sinYaw = yaw ? Math.sin(yaw) : 0;
+    const toCamera = p => ({
+      x: p.x * cosYaw + p.z * sinYaw + tx - camera.pos.x,
+      y: p.y + ty - camera.pos.y,
+      z: camera.pos.z - (-p.x * sinYaw + p.z * cosYaw + tz),
+    });
+    const faces = getFaces(edges);
+    const material = color.match(/[\d.]+/g).map(Number);
+    for (const face of faces) {
+      const points = face.map(toCamera);
+      const clipped = clipDepth(clipDepth(points, display.zNear, true), display.zFar, false);
+      if (clipped.length < 3) continue;
+      const a = points[0], b = points[1], c = points[2];
+      const ux = b.x - a.x, uy = b.y - a.y, uz = b.z - a.z;
+      const vx = c.x - a.x, vy = c.y - a.y, vz = c.z - a.z;
+      let nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+      const length = Math.hypot(nx, ny, nz);
+      if (length < 0.00001) continue;
+      // 内側から見るハンガーや薄い翼も表示する両面ライティング。
+      if (nx * a.x + ny * a.y + nz * a.z > 0) { nx = -nx; ny = -ny; nz = -nz; }
+      const light = 0.38 + 0.62 * Math.max(0, (nx * -0.35 + ny * 0.7 - nz * 0.62) / length);
+      const depth = clipped.reduce((sum, p) => sum + p.z, 0) / clipped.length;
+      const fog = Math.min(0.82, depth / display.zFar);
+      const strength = 0.65 + Math.min(1, material[3] ?? 1) * 0.35;
+      const rgb = material.slice(0, 3).map((v, i) => Math.round((v * light * strength + 12) * (1 - fog) + [2, 8, 24][i] * fog));
+      polygonQueue.push({ points: clipped, depth, fill: `rgb(${rgb.join(",")})` });
+    }
+    // グリッド・レールなど、面を持たない意図的な線だけを残す。
+    if (!faces.length) {
+      const count = edges instanceof Float32Array ? edges.length / 6 : edges.length;
+      for (let i = 0; i < count; i++) {
+        const segment = edges instanceof Float32Array
+          ? [{ x: edges[i * 6], y: edges[i * 6 + 1], z: edges[i * 6 + 2] }, { x: edges[i * 6 + 3], y: edges[i * 6 + 4], z: edges[i * 6 + 5] }]
+          : edges[i];
+        const clipped = clipDepth(clipDepth(segment.map(toCamera), display.zNear, true), display.zFar, false);
+        if (clipped.length < 2) continue;
+        polygonQueue.push({ points: [clipped[0], clipped[1]], depth: (clipped[0].z + clipped[1].z) * 0.5, color, width });
+      }
+    }
+  }
+
+  function flushPolygons() {
+    polygonQueue.sort((a, b) => b.depth - a.depth);
+    ctx.save();
+    ctx.shadowBlur = 0;
+    ctx.lineJoin = "round";
+    const projection = display.fov * canvas.height * 0.5;
+    for (const item of polygonQueue) {
+      ctx.beginPath();
+      item.points.forEach((p, i) => {
+        const x = canvas.width * 0.5 + p.x * projection / p.z;
+        const y = canvas.height * 0.5 - p.y * projection / p.z;
+        if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      });
+      if (item.fill) {
+        ctx.closePath();
+        ctx.fillStyle = item.fill;
+        ctx.fill();
+        ctx.strokeStyle = item.fill;
+        ctx.lineWidth = 0.65;
+        ctx.stroke();
+      } else {
+        ctx.strokeStyle = item.color;
+        ctx.lineWidth = item.width;
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+    polygonQueue.length = 0;
   }
 
   // === ステージ0ハンガーの描画 ===
@@ -2441,7 +2482,10 @@
       [4,5],[5,6],[6,7],[7,4],
       [0,4],[1,5],[2,6],[3,7],
     ];
-    return indices.map(([a, b]) => [pts[a], pts[b]]);
+    return withFaces(indices.map(([a, b]) => [pts[a], pts[b]]), [
+      [0, 3, 2, 1], [4, 5, 6, 7], [0, 1, 5, 4],
+      [3, 7, 6, 2], [0, 4, 7, 3], [1, 2, 6, 5],
+    ].map(face => face.map(i => pts[i])));
   }
 
   // === ゲート構造生成 ===
@@ -2480,6 +2524,8 @@
   // === ステージ0用ハンガー形状生成 ===
   function createHangarScene() {
     const frame = createBoxEdges(0, 13, 150, 42, 28, 74);
+    // 通過口は塞がず、ハンガーの床・天井・側壁だけを面にする。
+    frame[0].faces = frame[0].faces.slice(2);
     const sideSupports = [];
     for (const side of [-18, 18]) {
       for (let i = 0; i < 4; i++) {
@@ -2521,6 +2567,7 @@
     const doorLeft = createBoxEdges(-6, 13, 112, 10, 22, 3.2);
     const doorRight = createBoxEdges(6, 13, 112, 10, 22, 3.2);
     const exteriorRing = createBoxEdges(0, 24, 104, 38, 34, 6);
+    exteriorRing[0].faces = []; // 発進口の照明枠は線として残す。
     const towerAnchors = [];
     towerAnchors.push(...createBoxEdges(-28, 20, 138, 4, 40, 78));
     towerAnchors.push(...createBoxEdges(28, 20, 138, 4, 40, 78));
@@ -2557,6 +2604,7 @@
 
   function createAsteroidRingEdges(cx, cy, cz, radius, thickness, segments) {
     const edges = [];
+    const faces = [];
     for (let i = 0; i < segments; i++) {
       const a0 = (i / segments) * Math.PI * 2;
       const a1 = ((i + 1) / segments) * Math.PI * 2;
@@ -2568,8 +2616,9 @@
       edges.push([outer0, outer1]);
       edges.push([inner0, outer0]);
       edges.push([inner1, outer1]);
+      faces.push([inner0, inner1, outer1, outer0]);
     }
-    return edges;
+    return withFaces(edges, faces);
   }
 
   function createSpaceCorridor(cx, cy, czStart, length, sections, halfWidth) {
@@ -2621,56 +2670,34 @@
   }
 
   // === 辞書的なエッジ操作ユーティリティ ===
+  function mapEdgeGeometry(edges, mapPoint) {
+    return edges.map(edge => {
+      const mapped = edge.map(mapPoint);
+      if (edge.faces) mapped.faces = edge.faces.map(face => face.map(mapPoint));
+      return mapped;
+    });
+  }
+
   function translateEdgeList(edges, dx, dy, dz) {
-    return edges.map(([a, b]) => [
-      { x: a.x + dx, y: a.y + dy, z: a.z + dz },
-      { x: b.x + dx, y: b.y + dy, z: b.z + dz },
-    ]);
+    return mapEdgeGeometry(edges, p => ({ x: p.x + dx, y: p.y + dy, z: p.z + dz }));
   }
 
   function rotateEdgeListY(edges, angle) {
     const cosA = Math.cos(angle);
     const sinA = Math.sin(angle);
-    return edges.map(([a, b]) => {
-      const ax = a.x * cosA + a.z * sinA;
-      const az = -a.x * sinA + a.z * cosA;
-      const bx = b.x * cosA + b.z * sinA;
-      const bz = -b.x * sinA + b.z * cosA;
-      return [
-        { x: ax, y: a.y, z: az },
-        { x: bx, y: b.y, z: bz },
-      ];
-    });
+    return mapEdgeGeometry(edges, p => ({ x: p.x * cosA + p.z * sinA, y: p.y, z: -p.x * sinA + p.z * cosA }));
   }
 
   function rotateEdgeListX(edges, angle) {
     const cosA = Math.cos(angle);
     const sinA = Math.sin(angle);
-    return edges.map(([a, b]) => {
-      const ay = a.y * cosA - a.z * sinA;
-      const az = a.y * sinA + a.z * cosA;
-      const by = b.y * cosA - b.z * sinA;
-      const bz = b.y * sinA + b.z * cosA;
-      return [
-        { x: a.x, y: ay, z: az },
-        { x: b.x, y: by, z: bz },
-      ];
-    });
+    return mapEdgeGeometry(edges, p => ({ x: p.x, y: p.y * cosA - p.z * sinA, z: p.y * sinA + p.z * cosA }));
   }
 
   function rotateEdgeListZ(edges, angle) {
     const cosA = Math.cos(angle);
     const sinA = Math.sin(angle);
-    return edges.map(([a, b]) => {
-      const ax = a.x * cosA - a.y * sinA;
-      const ay = a.x * sinA + a.y * cosA;
-      const bx = b.x * cosA - b.y * sinA;
-      const by = b.x * sinA + b.y * cosA;
-      return [
-        { x: ax, y: ay, z: a.z },
-        { x: bx, y: by, z: b.z },
-      ];
-    });
+    return mapEdgeGeometry(edges, p => ({ x: p.x * cosA - p.y * sinA, y: p.x * sinA + p.y * cosA, z: p.z }));
   }
 
   function edgesToFloat32(edges) {
@@ -2688,13 +2715,14 @@
       buffer[p++] = b.y;
       buffer[p++] = b.z;
     }
+    buffer.faces = getFaces(edges);
     return buffer;
   }
 
   // === 敵シェイプ定義 ===
   function buildEnemyFighterShape() {
     // 小型戦闘機をローカル座標で定義（自機より短く薄い）
-    return [
+    const edges = [
       [{ x: -6, y: 0, z: -3 }, { x: 6, y: 0, z: -3 }],
       [{ x: -3, y: 1.5, z: 0 }, { x: 0, y: -2, z: -10 }],
       [{ x: 3, y: 1.5, z: 0 }, { x: 0, y: -2, z: -10 }],
@@ -2703,6 +2731,15 @@
       [{ x: -1.5, y: -1, z: -6 }, { x: -1.5, y: 1, z: 2 }],
       [{ x: 1.5, y: -1, z: -6 }, { x: 1.5, y: 1, z: 2 }],
     ];
+    const nose = edges[1][1], tail = edges[3][1];
+    const left = edges[1][0], right = edges[2][0];
+    const keel = { x: 0, y: -2, z: 2 };
+    return withFaces(edges, [
+      [nose, left, tail], [nose, tail, right], [nose, keel, left],
+      [nose, right, keel], [left, keel, tail], [right, tail, keel],
+      [edges[0][0], nose, tail], [edges[0][1], tail, nose],
+      [edges[4][0], edges[4][1], nose],
+    ]);
   }
 
   function buildGroundRobotShape() {
@@ -2866,8 +2903,9 @@
   }
 
   function buildFinalBossFace() {
-    // 巨大な顔型ボスのワイヤーフレーム群を生成
+    // 顔の奥面と側面を分割し、目・鼻・口が手前に見える立体マスクを生成。
     const outlineEdges = [];
+    const outlineFaces = [];
     const segments = 28;
     const radiusX = 90;
     const radiusY = 70;
@@ -2885,7 +2923,14 @@
         [{ x: ax * 0.9, y: ay * 0.94, z: innerZ }, { x: bx * 0.9, y: by * 0.94, z: innerZ }],
         [{ x: ax, y: ay, z: frontZ }, { x: ax * 0.85, y: ay * 0.88, z: innerZ }],
       );
+      const a = { x: ax, y: ay, z: frontZ };
+      const b = { x: bx, y: by, z: frontZ };
+      outlineFaces.push(
+        [{ x: 0, y: 0, z: frontZ - 12 }, a, b],
+        [a, { x: ax * 0.9, y: ay * 0.94, z: innerZ }, { x: bx * 0.9, y: by * 0.94, z: innerZ }, b],
+      );
     }
+    withFaces(outlineEdges, outlineFaces);
     const eyes = [
       ...createBoxEdges(-32, 18, -48, 26, 16, 8),
       ...createBoxEdges(32, 18, -48, 26, 16, 8),
@@ -2908,6 +2953,7 @@
       const by = Math.sin(t1) * mouthRadiusY - 38;
       mouthEdges.push([{ x: ax, y: ay, z: mouthZ }, { x: bx, y: by, z: mouthZ }]);
     }
+    withFaces(mouthEdges, mouthEdges.map(edge => [{ x: 0, y: -38, z: mouthZ }, ...edge]));
     const crown = [];
     crown.push(...createBoxEdges(0, 74, -34, 60, 12, 44));
     for (let i = -2; i <= 2; i++) {
@@ -2922,6 +2968,11 @@
           { x: spikeX + i * 2, y: 88, z: -24 },
         ],
       );
+      crown[crown.length - 2].faces = [[
+        { x: spikeX - 5, y: 84, z: -24 },
+        { x: spikeX, y: 104, z: -60 },
+        { x: spikeX + 5, y: 84, z: -24 },
+      ]];
     }
     const edges = {
       outline: edgesToFloat32(outlineEdges),
@@ -5182,10 +5233,8 @@
         const move = 2400;
         if (obj.position) obj.position.z -= move;
         if (obj.edges) {
-          for (const edge of obj.edges) {
-            edge[0].z -= move;
-            edge[1].z -= move;
-          }
+          // 面と線を一緒に移し、共有頂点の重複移動を避ける。
+          obj.edges = translateEdgeList(obj.edges, 0, 0, -move);
         }
       }
     }
@@ -5340,7 +5389,7 @@
     }
   }
 
-  // === 自機のワイヤーフレーム ===
+  // === 自機のポリゴン形状 ===
   function getPlayerEdges() {
     const wingSpan = 18;
     const noseZ = player.pos.z - 16;
@@ -5376,18 +5425,22 @@
         { x: player.pos.x, y: centerY + 6, z: tailZ },
       ],
     ];
+    const nose = rawEdges[1][1], tail = rawEdges[3][1];
+    const left = rawEdges[1][0], right = rawEdges[2][0];
+    const keel = { x: player.pos.x, y: centerY - 2, z: tailZ };
+    withFaces(rawEdges, [
+      [nose, left, tail], [nose, tail, right], [nose, keel, left],
+      [nose, right, keel], [left, keel, tail], [right, tail, keel],
+      [rawEdges[0][0], nose, tail], [rawEdges[0][1], tail, nose],
+      [tail, rawEdges[4][1], { x: player.pos.x, y: centerY, z: tailZ + 5 }],
+    ]);
     const cosR = Math.cos(player.roll);
     const sinR = Math.sin(player.roll);
-    const rotated = rawEdges.map(([a, b]) => {
-      const arx = (a.x - player.pos.x) * cosR - (a.y - centerY) * sinR + player.pos.x;
-      const ary = (a.x - player.pos.x) * sinR + (a.y - centerY) * cosR + centerY;
-      const brx = (b.x - player.pos.x) * cosR - (b.y - centerY) * sinR + player.pos.x;
-      const bry = (b.x - player.pos.x) * sinR + (b.y - centerY) * cosR + centerY;
-      return [
-        { x: arx, y: ary, z: a.z },
-        { x: brx, y: bry, z: b.z },
-      ];
-    });
+    const rotated = mapEdgeGeometry(rawEdges, p => ({
+      x: (p.x - player.pos.x) * cosR - (p.y - centerY) * sinR + player.pos.x,
+      y: (p.x - player.pos.x) * sinR + (p.y - centerY) * cosR + centerY,
+      z: p.z,
+    }));
     return rotated;
   }
 
@@ -5883,6 +5936,8 @@
 
     ctx.save();
 
+    polygonQueue.length = 0;
+    const worldOverlays = [];
     const cityFade = environment === "space" ? Math.max(0, 1 - skyMix * 1.4) : 1;
     if (cityFade > 0.02) {
       for (const obj of cityObjects) {
@@ -5929,6 +5984,7 @@
         drawEdges(bossGroups.eyes.edges, "rgba(0, 255, 255, 0.95)", 3.2, "rgba(0, 200, 255, 0.88)", bossGroups.eyes.transform);
         drawEdges(bossGroups.nose.edges, "rgba(0, 200, 255, 0.9)", 2.6, "rgba(0, 140, 255, 0.82)", bossGroups.nose.transform);
         drawEdges(bossGroups.mouth.edges, "rgba(0, 170, 255, 0.9)", 3.4, "rgba(0, 120, 255, 0.8)", bossGroups.mouth.transform);
+        worldOverlays.push(() => {
         if (boss.suctionActive && boss.suctionProgress > 0) {
           const haloAlpha = 0.25 + boss.suctionProgress * 0.35;
           ctx.strokeStyle = `rgba(0, 255, 255, ${haloAlpha})`;
@@ -5951,10 +6007,12 @@
           const mouthOpen = Math.pow(Math.max(0, wave), 1.2);
           drawFinalBossLaughMouth(mouthOpen);
         }
+        });
       }
     }
 
     if (boss.variant === "finalFace" && boss.active && boss.laughTimer > 0) {
+      worldOverlays.push(() => {
       // 笑い演出のオーバーレイを中央に表示
       const laughAlpha = Math.min(1, boss.laughTimer / 1.6);
       ctx.save();
@@ -5967,6 +6025,7 @@
       ctx.shadowBlur = 26;
       ctx.fillText("WAHAHA!!", canvas.width * 0.5, canvas.height * 0.26);
       ctx.restore();
+      });
     }
 
     // 敵機描画（空中・地上の両方）
@@ -5997,6 +6056,14 @@
       }
     }
 
+    const nowFrame = performance.now();
+    const invulnFlash = player.invuln > 0 && Math.floor(nowFrame * 0.02) % 2 === 0;
+    if (player.visible && (!invulnFlash || gamePhase === "stage0")) {
+      drawEdges(getPlayerEdges(), "rgba(0, 188, 255, 0.95)", 2.4, "rgba(0, 188, 255, 0.9)");
+    }
+    flushPolygons();
+    for (const drawOverlay of worldOverlays) drawOverlay();
+
     drawShieldPickups();
     drawExplosions();
 
@@ -6015,13 +6082,8 @@
     if (player.visible && gamePhase === "cityExit") {
       drawSpaceAscentEffect();
     }
-    const nowFrame = performance.now();
-    const invulnFlash = player.invuln > 0 && Math.floor(nowFrame * 0.02) % 2 === 0;
     if (player.visible) {
       drawInvulnAura();
-    }
-    if (player.visible && (!invulnFlash || gamePhase === "stage0")) {
-      drawEdges(getPlayerEdges(), "rgba(0, 188, 255, 0.95)", 2.4, "rgba(0, 188, 255, 0.9)");
     }
 
     // ボスHPバーとステージステータス
