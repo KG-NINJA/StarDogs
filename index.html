@@ -2926,7 +2926,8 @@
       const a = { x: ax, y: ay, z: frontZ };
       const b = { x: bx, y: by, z: frontZ };
       outlineFaces.push(
-        [{ x: 0, y: 0, z: frontZ - 12 }, a, b],
+        // 正面を向くヨー角はπ。中央を目・鼻より奥へ引き、外殻で顔を覆わない。
+        [{ x: 0, y: 0, z: innerZ }, a, b],
         [a, { x: ax * 0.9, y: ay * 0.94, z: innerZ }, { x: bx * 0.9, y: by * 0.94, z: innerZ }, b],
       );
     }
