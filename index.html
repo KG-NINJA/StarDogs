@@ -128,7 +128,7 @@
 <canvas id="view" width="1280" height="720"></canvas>
 <canvas id="aiPanel" width="150" height="100" aria-hidden="true"></canvas>
 <div id="aiPanelGuide" aria-hidden="true">VISION AI KEY: H = PLAYER HP / E = NEAREST ENEMY + DIST / S = STAGE CODE / EV = EVENT CODE</div>
-<div id="hud">CITY RUN / WIREFRAME MODE</div>
+<div id="hud">CITY RUN / POLYGON MODE</div>
 <div id="soundMode">
   <button class="mode-btn active" id="gameMode">Game</button>
   <button class="mode-btn" id="finalBossMode">Final Boss Test</button>
@@ -6059,9 +6059,6 @@
 
     const nowFrame = performance.now();
     const invulnFlash = player.invuln > 0 && Math.floor(nowFrame * 0.02) % 2 === 0;
-    if (player.visible && (!invulnFlash || gamePhase === "stage0")) {
-      drawEdges(getPlayerEdges(), "rgba(0, 188, 255, 0.95)", 2.4, "rgba(0, 188, 255, 0.9)");
-    }
     flushPolygons();
     for (const drawOverlay of worldOverlays) drawOverlay();
 
@@ -6085,6 +6082,11 @@
     }
     if (player.visible) {
       drawInvulnAura();
+    }
+    // 従来どおり自機を最前面に置き、追尾機がカメラ前を横切っても操作位置を見失わせない。
+    if (player.visible && (!invulnFlash || gamePhase === "stage0")) {
+      drawEdges(getPlayerEdges(), "rgba(0, 188, 255, 0.95)", 2.4, "rgba(0, 188, 255, 0.9)");
+      flushPolygons();
     }
 
     // ボスHPバーとステージステータス
